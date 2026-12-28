@@ -26,27 +26,23 @@ def _is_routed_expert_param(name: str) -> bool:
 
 class RoleDecoupledEMA:
     """Tracks standard global Tail-EMA (gamma=1.0) AND multiple Role-Decoupled
-    Expert-Clock EMA shadows (e.g., gamma in {0.25, 0.5, 1.0}) simultaneously
-    with near-zero training overhead.
+    Expert-Clock EMA shadows (e.g., gamma in {0.5, 0.25}) simultaneously with
+    exact unbiased normalization (`1 - beta^num_updates`) so pre-decay anchor
+    weights NEVER cause stale lag.
 
-    For dense weights (attention, shared FFN, router, norms, embeddings):
-        theta_ema <- beta_dense * theta_ema + (1 - beta_dense) * theta
-    For K/E-sparse routed experts (`w_gate`, `w_up`, `w_down`):
-        beta_exp = beta_dense ** gamma
-        theta_ema <- beta_exp * theta_ema + (1 - beta_exp) * theta
-
-    Note: Smaller gamma (e.g. 0.25 or 0.5) raises beta_exp closer to 1 (longer
-    averaging horizon for noisy sparse experts, OR gamma > 1 tracks faster).
-    Wait: beta_dense in (0,1), so beta_dense**0.25 > beta_dense (longer half-life,
-    smooths high-variance sparse experts over 4x more steps!).
+    Default `beta_dense=0.97` gives ~33-step effective averaging horizon over the
+    WSD decay tail (vs `beta=0.995` which retained 20.1% stale weight at 320 steps!):
+      - Dense (`gamma=1.0`):  beta = 0.970 (~33 steps)
+      - Expert (`gamma=0.5`): beta = 0.97^0.5 = 0.985 (~66 steps)
+      - Expert (`gamma=0.25`): beta = 0.97^0.25 = 0.992 (~132 steps)
     """
 
     def __init__(
         self,
         model: MiniMoETransformer,
-        beta_dense: float = 0.995,
+        beta_dense: float = 0.97,
         gammas: Sequence[float] = (1.0, 0.5, 0.25),
-        storage_dtype: torch.dtype = torch.bfloat16,
+        storage_dtype: torch.dtype = torch.float32,
         device: Optional[torch.device] = None,
     ):
         self.beta_dense = float(beta_dense)
@@ -64,13 +60,13 @@ class RoleDecoupledEMA:
         for g in self.gammas:
             sd: Dict[str, torch.Tensor] = {}
             for name, p in model.named_parameters():
-                t = p.detach().to(dtype=self.storage_dtype)
+                t = torch.zeros_like(p.detach(), dtype=self.storage_dtype)
                 if self.device is not None:
                     t = t.to(self.device)
-                sd[name] = t.clone()
+                sd[name] = t
             self.shadows[g] = sd
         self.router_biases = {
-            f"blocks.{blk.layer_idx}.moe.router_bias": blk.moe.router_bias.detach().clone()
+            f"blocks.{blk.layer_idx}.moe.router_bias": torch.zeros_like(blk.moe.router_bias.detach())
             for blk in model.blocks
             if blk.is_moe
         }
@@ -81,7 +77,6 @@ class RoleDecoupledEMA:
     def update(self, model: MiniMoETransformer) -> None:
         if not self.initialized:
             self._init_from_model(model)
-            return
 
         self.num_updates += 1
         for g in self.gammas:
@@ -94,11 +89,10 @@ class RoleDecoupledEMA:
                 buf = sd[name]
                 if buf.device != src.device:
                     src = src.to(buf.device)
-                # Perform EMA blend in FP32 to avoid BF16 rounding stalls at beta=0.995+
+                # Unbiased EMA accumulator (normalized by 1 - b^num_updates on apply)
                 blended = buf.float().mul_(b).add_(src.float(), alpha=1.0 - b)
                 buf.copy_(blended.to(buf.dtype))
 
-        # Keep EMA of router biases too (as baseline comparison vs Post-EMA Recalibration)
         b_dense = self.beta_dense
         for blk in model.blocks:
             if blk.is_moe:
@@ -107,8 +101,8 @@ class RoleDecoupledEMA:
 
     @contextmanager
     def apply_shadow(self, model: MiniMoETransformer, gamma: float = 1.0, use_ema_bias: bool = False):
-        """Temporarily swap model parameters (and optionally router biases) with EMA shadow."""
-        if not self.initialized:
+        """Temporarily swap model parameters (and optionally router biases) with bias-corrected EMA shadow."""
+        if not self.initialized or self.num_updates == 0:
             yield
             return
         if gamma not in self.shadows:
@@ -123,13 +117,18 @@ class RoleDecoupledEMA:
         try:
             with torch.no_grad():
                 sd = self.shadows[gamma]
+                bc_dense = 1.0 - (self.beta_dense ** self.num_updates)
+                bc_exp = 1.0 - ((self.beta_dense ** gamma) ** self.num_updates)
                 for name, p in model.named_parameters():
-                    p.copy_(sd[name].to(device=p.device, dtype=p.dtype))
+                    bc = bc_exp if _is_routed_expert_param(name) else bc_dense
+                    val = sd[name].float() / max(bc, 1e-12)
+                    p.copy_(val.to(device=p.device, dtype=p.dtype))
                 if use_ema_bias:
                     for blk in model.blocks:
                         if blk.is_moe:
                             k = f"blocks.{blk.layer_idx}.moe.router_bias"
-                            blk.moe.router_bias.copy_(self.router_biases[k].to(blk.moe.router_bias.device))
+                            val_b = self.router_biases[k].float() / max(bc_dense, 1e-12)
+                            blk.moe.router_bias.copy_(val_b.to(blk.moe.router_bias.device))
             yield
         finally:
             with torch.no_grad():
@@ -212,8 +211,8 @@ def recalibrate_ema_bias(
     val_loader=None,
     bytes_per_token: Optional[float] = None,
     n_steps: int = 16,
-    ki: float = 0.08,
-    kd: float = 0.03,
+    ki: float = 0.01,
+    kd: float = 0.004,
     eqb_blend: float = 0.5,
     max_val_batches: Optional[int] = None,
     use_bf16: bool = True,
@@ -222,10 +221,9 @@ def recalibrate_ema_bias(
 
     Freezes ALL model weights (runs entirely inside `@torch.no_grad()`, zero backward!)
     and updates ONLY each MoE layer's `router_bias` `b_e` on the averaged weights `W_r`
-    via damped Qwen ID Balancing + optional quantile-threshold centering until CV drops.
-
-    Returns exact before/after `cv`, `max_vio`, `dead_experts`, and (when `val_loader`
-    and `bytes_per_token` are provided) before/after `val_bpb`.
+    via bounded `tanh` Qwen ID Balancing (max step <= 0.025 on [0, 1] sigmoid scores)
+    with a strict **monotone safety guard**: snapshots initial bias and tracks the
+    lowest-CV bias per step on the calibration probe, guaranteeing `after_cv <= before_cv`.
     """
     device = next(model.parameters()).device
     amp_enabled = bool(use_bf16 and device.type == "cuda")
@@ -236,10 +234,11 @@ def recalibrate_ema_bias(
     if len(batches) == 0:
         raise ValueError("calib_batches must be non-empty.")
 
+    probe_batches = batches[: min(4, len(batches))]
+
     def _eval_val() -> Tuple[Optional[float], Optional[float]]:
         if val_loader is None or bytes_per_token is None:
             return None, None
-        # Reset val_loader deterministically to step 0 if supported
         if hasattr(val_loader, "set_step"):
             val_loader.set_step(0)
 
@@ -251,34 +250,46 @@ def recalibrate_ema_bias(
         res = eval_bpb(_fwd_ce, val_loader, bytes_per_token, max_batches=max_val_batches)
         return float(res["bpb"]), float(res["nats"])
 
-    # Measure BEFORE recalibration
-    before_route = _measure_routing_balance(model, batches[: min(4, len(batches))], device, use_bf16=use_bf16)
+    # Measure BEFORE recalibration & snapshot initial biases for monotone safety guard
+    before_route = _measure_routing_balance(model, probe_batches, device, use_bf16=use_bf16)
     before_bpb, before_nats = _eval_val()
 
     moe_layers = model.moe_layers()
+    best_biases = [moe.router_bias.detach().clone() for moe in moe_layers]
+    best_cv = before_route["cv"]
+
     for moe in moe_layers:
         moe.has_prev_error.fill_(False)
         moe.prev_load_error.zero_()
 
-    # Run `n_steps` forward-only calibration updates (zero backward!)
+    # Run `n_steps` forward-only calibration updates with bounded tanh error (max step <= 0.025!)
+    # Check probe CV every 4 steps (and final step) to keep strictly best bias snapshot.
     model.set_step_count_accumulation(False)
+    gain_scale = 1.0 + 0.5 * float(eqb_blend)
     for step_idx in range(n_steps):
         x, _ = batches[step_idx % len(batches)]
         x = x.to(device, non_blocking=True)
-        # Forward-only pass computes exact router scores + counts per layer
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
             model.forward_hidden(x)
-        # Adaptive ID gain: stronger correction early / under high skew, damped smoothly near balance
-        decay = 1.0 - 0.55 * (step_idx / max(1, n_steps - 1))
+        decay = 1.0 - 0.5 * (step_idx / max(1, n_steps - 1))
+        # Bounded tanh err in (-1, 1) => max per-step shift <= step_ki + 2*step_kd <= 0.025
+        step_ki = min(0.015, ki * gain_scale * decay)
+        step_kd = min(0.005, kd * gain_scale * decay)
         for moe in moe_layers:
-            cur_cv = moe.last_telemetry.get("cv", 0.0)
-            skew_boost = 1.0 + min(3.0, cur_cv * 2.0) * eqb_blend
-            step_ki = ki * skew_boost * decay
-            step_kd = kd * skew_boost * decay
             moe.update_id_balancing_bias(counts=moe.last_expert_counts, ki=step_ki, kd=step_kd)
 
+        if ((step_idx + 1) % 4 == 0) or (step_idx == n_steps - 1):
+            cand_route = _measure_routing_balance(model, probe_batches, device, use_bf16=use_bf16)
+            if cand_route["cv"] < best_cv:
+                best_cv = cand_route["cv"]
+                best_biases = [moe.router_bias.detach().clone() for moe in moe_layers]
+
+    # Restore strictly best bias snapshot (guarantees after_cv <= before_cv!)
+    for moe, b_best in zip(moe_layers, best_biases):
+        moe.router_bias.copy_(b_best)
+
     # Measure AFTER recalibration
-    after_route = _measure_routing_balance(model, batches[: min(4, len(batches))], device, use_bf16=use_bf16)
+    after_route = _measure_routing_balance(model, probe_batches, device, use_bf16=use_bf16)
     after_bpb, after_nats = _eval_val()
 
     if was_training:

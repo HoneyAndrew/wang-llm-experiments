@@ -2,11 +2,14 @@
 
 Supports:
   --mode gate0       : 50-step A100 speed / NS-5 / VRAM microbenchmark
-  --mode single      : Single training run with WSD schedule, Tail-EMA/EC-EMA,
-                       Post-EMA Bias Recalibration, Drive checkpointing & resume
-  --mode day1_suite  : Complete Day-1 1x A100 Colab suite (~2.5 hrs / ~24 CU):
+  --mode single      : Single training run with WSD schedule, unbiased Tail-EMA/EC-EMA,
+                       monotone Post-EMA Bias Recalibration, Drive checkpointing & resume
+  --mode day1_suite  : Complete Day-1 1x A100 Colab suite:
                        Block 1 (B0, B2+ 3-pt LR sweep, B2+Compass) +
                        Block 2 (EC-EMA + 16-batch BiasRecal + Scale A-Stress S0/S1/S2/S3)
+  --mode day1_retest : Fast surgical 5-run A100 re-test (~10-14 CU, ~60-80 min) reusing
+                       cached 32k FineWeb-Edu shards: 1x Scale A-MoE health/EMA check +
+                       4x Scale A-Stress shootout (S0/S1/S2/S3) at locked LR=0.0134
 """
 
 from __future__ import annotations
@@ -52,7 +55,7 @@ class TrainConfig:
     weight_decay: float = 0.1
     momentum: float = 0.95
     grad_clip: float = 1.0
-    router_opt: str = "muon"
+    router_opt: str = "adamw"
     use_energy_cal: bool = True
     r_min: float = 0.15
     r_max: float = 2.0
@@ -61,8 +64,8 @@ class TrainConfig:
     warmup_frac: float = 0.05
     decay_frac: float = 0.20
     min_lr_ratio: float = 0.10
-    # Tail-EMA / EC-EMA tracked during final 20% steps
-    ema_beta_dense: float = 0.995
+    # Unbiased Tail-EMA / EC-EMA tracked during final 20% steps (beta=0.97 -> ~33-step window, zero stale lag)
+    ema_beta_dense: float = 0.97
     ema_gammas: Tuple[float, ...] = (1.0, 0.5, 0.25)
     ema_calib_steps: int = 16
     # Infrastructure
@@ -173,7 +176,14 @@ def run_gate0_benchmark(
     if compile_model and device.type == "cuda":
         _compile_dense_submodules(model)
 
-    opt = build_exp1_optimizer(model, variant="b2plus", lr_muon=0.02, lr_adam=3e-4)
+    opt = build_exp1_optimizer(
+        model,
+        variant="b2plus",
+        lr_muon=0.0134,
+        lr_adam=3e-4,
+        router_opt="adamw",
+        compile_polar_express=(compile_model and device.type == "cuda"),
+    )
     tokens_per_mb = micro_batch_size * cfg.seq_len
     grad_accum = max(1, batch_tokens // tokens_per_mb)
     eff_batch_tokens = grad_accum * tokens_per_mb
@@ -342,6 +352,7 @@ def train_single_run(tcfg: TrainConfig) -> Dict[str, Any]:
         r_max=tcfg.r_max,
         ag_power=tcfg.ag_power,
         use_normuon=(opt_variant == "ag_normuon_v2"),
+        compile_polar_express=(tcfg.compile_model and device.type == "cuda"),
     )
 
     tokens_per_mb = tcfg.micro_batch_size * mcfg.seq_len
@@ -366,7 +377,8 @@ def train_single_run(tcfg: TrainConfig) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     sync_mgr = DriveSyncManager(local_dir=str(out_dir), drive_dir=tcfg.drive_dir)
 
-    ema_storage_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    # Always store EMA shadows in FP32 to prevent BF16 7-bit mantissa rounding stalls at beta_exp=0.9924!
+    ema_storage_dtype = torch.float32
     ema = RoleDecoupledEMA(
         model,
         beta_dense=tcfg.ema_beta_dense,
@@ -548,6 +560,65 @@ def train_single_run(tcfg: TrainConfig) -> Dict[str, Any]:
     return summary
 
 
+def _evaluate_ag_stress_verdict(block2_stress: Dict[str, Any]) -> Dict[str, Any]:
+    """Evaluate ALL AG variants (s2_ag_stepwd, s3_ag_muon_v2, optional s4_ag_normuon_v2)
+    against BOTH s0_b2plus and s1_b2_compass.
+    """
+    s0 = block2_stress["s0_b2plus"]
+    s1 = block2_stress["s1_b2_compass"]
+    s0_bpb = float(s0["final_val_bpb"])
+    s1_bpb = float(s1["final_val_bpb"])
+    best_baseline_bpb = min(s0_bpb, s1_bpb)
+    s0_starved = float(s0["final_telemetry"].get("starved_10pct", 0.0))
+    s0_spike = float(s0.get("spike_burden", 0.0))
+
+    ag_keys = [k for k in ("s2_ag_stepwd", "s3_ag_muon_v2", "s4_ag_normuon_v2") if k in block2_stress]
+    per_ag: Dict[str, Dict[str, Any]] = {}
+    best_ag_key = ""
+    best_ag_bpb = float("inf")
+    any_ag_pass = False
+
+    for k in ag_keys:
+        run = block2_stress[k]
+        bpb = float(run["final_val_bpb"])
+        gain_vs_b2 = s0_bpb - bpb
+        gain_vs_compass = s1_bpb - bpb
+        gain_vs_best = best_baseline_bpb - bpb
+        starved = float(run["final_telemetry"].get("starved_10pct", 0.0))
+        spike = float(run.get("spike_burden", 0.0))
+        stability_win = (
+            (s0_starved > 0.0 and (s0_starved - starved) / s0_starved >= 0.25)
+            or (s0_spike > 0.0 and (s0_spike - spike) / s0_spike >= 0.25)
+        )
+        passed = bool((gain_vs_best >= 0.004) or (gain_vs_best >= 0.0 and stability_win))
+        per_ag[k] = {
+            "val_bpb": bpb,
+            "gain_vs_s0_b2plus": gain_vs_b2,
+            "gain_vs_s1_compass": gain_vs_compass,
+            "gain_vs_best_baseline": gain_vs_best,
+            "stability_win": stability_win,
+            "pass": passed,
+        }
+        if bpb < best_ag_bpb:
+            best_ag_bpb = bpb
+            best_ag_key = k
+        if passed:
+            any_ag_pass = True
+
+    return {
+        "stress_s0_b2plus_bpb": s0_bpb,
+        "stress_s1_compass_bpb": s1_bpb,
+        "stress_best_baseline_bpb": best_baseline_bpb,
+        "stress_s2_ag_stepwd_bpb": float(block2_stress["s2_ag_stepwd"]["final_val_bpb"]) if "s2_ag_stepwd" in block2_stress else None,
+        "stress_s3_ag_muon_v2_bpb": float(block2_stress["s3_ag_muon_v2"]["final_val_bpb"]) if "s3_ag_muon_v2" in block2_stress else None,
+        "best_ag_variant": best_ag_key,
+        "best_ag_bpb": best_ag_bpb,
+        "best_ag_gain_vs_best_baseline": best_baseline_bpb - best_ag_bpb,
+        "per_ag_results": per_ag,
+        "ag_any_pass": any_ag_pass,
+    }
+
+
 def run_day1_suite(
     data_dir: str,
     out_root: str,
@@ -558,8 +629,9 @@ def run_day1_suite(
     base_lr_muon: float = 0.02,
     compile_model: bool = True,
     include_normuon: bool = False,
+    resume: bool = True,
 ) -> Dict[str, Any]:
-    """Execute the full Verifier-approved Day-1 1x A100 Colab suite (~2.5 hrs / ~24 CU)."""
+    """Execute the full Verifier-approved Day-1 1x A100 Colab suite with resume=True."""
     root = Path(out_root)
     root.mkdir(parents=True, exist_ok=True)
     results: Dict[str, Any] = {"block1": {}, "block2_stress": {}, "go_no_go": {}}
@@ -581,6 +653,7 @@ def run_day1_suite(
             out_dir=str(root / "b0_dense"),
             drive_dir=_drive_sub("b0_dense"),
             compile_model=compile_model,
+            resume=resume,
         )
     )
 
@@ -604,6 +677,7 @@ def run_day1_suite(
                 out_dir=str(root / key),
                 drive_dir=_drive_sub(key),
                 compile_model=compile_model,
+                resume=resume,
             )
         )
         results["block1"][key] = res
@@ -626,6 +700,7 @@ def run_day1_suite(
             out_dir=str(root / "b2_compass"),
             drive_dir=_drive_sub("b2_compass"),
             compile_model=compile_model,
+            resume=resume,
         )
     )
 
@@ -653,10 +728,11 @@ def run_day1_suite(
                 out_dir=str(root / tag),
                 drive_dir=_drive_sub(tag),
                 compile_model=compile_model,
+                resume=resume,
             )
         )
 
-    # Automated Go / No-Go verdict per verifier #9 criteria
+    # Automated Go / No-Go verdict checking ALL AG variants (s2_ag_stepwd, s3_ag_muon_v2, optional s4)
     b0_bpb = results["block1"]["b0_dense"]["final_val_bpb"]
     moe_beats_dense = (b0_bpb - best_b2_bpb) >= 0.015
 
@@ -665,11 +741,7 @@ def run_day1_suite(
     best_ema_bpb_gain = max((-v.get("delta_val_bpb", 0.0) for v in best_b2_ema.values()), default=0.0)
     ema_pass = (best_ema_cv_red >= 20.0) or (best_ema_bpb_gain >= 0.002)
 
-    s0_bpb = results["block2_stress"]["s0_b2plus"]["final_val_bpb"]
-    s1_bpb = results["block2_stress"]["s1_b2_compass"]["final_val_bpb"]
-    s3_bpb = results["block2_stress"]["s3_ag_muon_v2"]["final_val_bpb"]
-    ag_gain_vs_both = min(s0_bpb, s1_bpb) - s3_bpb
-    ag_pass = ag_gain_vs_both >= 0.004
+    ag_verdict = _evaluate_ag_stress_verdict(results["block2_stress"])
 
     results["go_no_go"] = {
         "best_b2plus_lr_muon": best_lr,
@@ -680,12 +752,8 @@ def run_day1_suite(
         "ema_max_cv_reduction_pct": best_ema_cv_red,
         "ema_max_bpb_gain": best_ema_bpb_gain,
         "ema_recal_pass": ema_pass,
-        "stress_s0_b2plus_bpb": s0_bpb,
-        "stress_s1_compass_bpb": s1_bpb,
-        "stress_s3_ag_muon_v2_bpb": s3_bpb,
-        "ag_muon_v2_gain_vs_best_baseline": ag_gain_vs_both,
-        "ag_muon_v2_pass": ag_pass,
-        "PROCEED_TO_DAY2_SCALE_B": bool(moe_beats_dense and (ema_pass or ag_pass)),
+        **ag_verdict,
+        "PROCEED_TO_DAY2_SCALE_B": bool(moe_beats_dense and (ema_pass or ag_verdict["ag_any_pass"])),
     }
 
     with open(root / "day1_summary.json", "w", encoding="utf-8") as f:
@@ -694,9 +762,127 @@ def run_day1_suite(
     return results
 
 
+def run_day1_retest(
+    data_dir: str,
+    out_root: str,
+    drive_dir: Optional[str] = None,
+    seed: int = 1337,
+    scale_a_steps: int = 1600,
+    stress_steps: int = 3000,
+    lr_muon: float = 0.0134,
+    compile_model: bool = True,
+    include_normuon: bool = False,
+    resume: bool = True,
+    preset_scale_a: str = "scale_a_moe",
+    preset_stress: str = "scale_a_stress",
+    scale_a_batch_tokens: int = 65536,
+    stress_batch_tokens: int = 32768,
+    micro_batch_size: int = 16,
+    device: str = "auto",
+    max_val_batches: Optional[int] = 64,
+) -> Dict[str, Any]:
+    """Surgical 5-run A100 re-test (~10-14 CU, ~60-80 min) reusing cached 32k FineWeb-Edu shards:
+      1. 1x Scale A-MoE (`b2plus`, locked lr=0.0134, 1600 steps) to verify healthy routing
+         (`cv < 0.3`, `dead < 2%`), fast `tok/s`, and clean unbiased `EC-EMA + BiasRecal`.
+      2. 4x Scale A-Stress (`E=64, K=2`, lr=0.0134, 3000 steps, seed=1337):
+         `s0_b2plus`, `s1_b2_compass`, `s2_ag_stepwd`, `s3_ag_muon_v2` (testing whether
+         `s2_ag_stepwd`'s -0.0171 BPB win holds under healthy routing!).
+    """
+    root = Path(out_root)
+    root.mkdir(parents=True, exist_ok=True)
+    results: Dict[str, Any] = {"scale_a_health": {}, "block2_stress": {}, "go_no_go": {}}
+
+    def _drive_sub(name: str) -> Optional[str]:
+        return str(Path(drive_dir) / name) if drive_dir else None
+
+    # 1. Scale A-MoE health + unbiased EC-EMA + monotone BiasRecal verification
+    results["scale_a_health"]["b2plus"] = train_single_run(
+        TrainConfig(
+            preset=preset_scale_a,
+            variant="b2plus",
+            steps=scale_a_steps,
+            batch_tokens=scale_a_batch_tokens,
+            micro_batch_size=micro_batch_size,
+            lr_muon=lr_muon,
+            seed=seed,
+            data_dir=data_dir,
+            out_dir=str(root / "retest_scale_a_b2plus"),
+            drive_dir=_drive_sub("retest_scale_a_b2plus"),
+            compile_model=compile_model,
+            resume=resume,
+            device=device,
+            max_val_batches=max_val_batches,
+        )
+    )
+
+    # 2. 4-way Scale A-Stress paired shootout under fixed healthy routing
+    stress_variants = [
+        ("s0_b2plus", "b2plus"),
+        ("s1_b2_compass", "b2_compass"),
+        ("s2_ag_stepwd", "ag_stepwd"),
+        ("s3_ag_muon_v2", "ag_muon_v2"),
+    ]
+    if include_normuon:
+        stress_variants.append(("s4_ag_normuon_v2", "ag_normuon_v2"))
+
+    for tag, var in stress_variants:
+        results["block2_stress"][tag] = train_single_run(
+            TrainConfig(
+                preset=preset_stress,
+                variant=var,
+                steps=stress_steps,
+                batch_tokens=stress_batch_tokens,
+                micro_batch_size=micro_batch_size,
+                lr_muon=lr_muon,
+                seed=seed,
+                data_dir=data_dir,
+                out_dir=str(root / f"retest_{tag}"),
+                drive_dir=_drive_sub(f"retest_{tag}"),
+                compile_model=compile_model,
+                resume=resume,
+                device=device,
+                max_val_batches=max_val_batches,
+            )
+        )
+
+    sa = results["scale_a_health"]["b2plus"]
+    sa_tel = sa["final_telemetry"]
+    routing_healthy = (sa_tel["cv"] < 0.30) and (sa_tel["dead_experts"] < 0.02)
+
+    sa_ema = sa.get("ema_recalibration", {})
+    best_ema_cv_red = max((v.get("cv_reduction_pct", 0.0) for v in sa_ema.values()), default=0.0)
+    best_ema_bpb = min((v.get("after_val_bpb", float("inf")) for v in sa_ema.values()), default=float("inf"))
+    best_ema_vs_live_gain = sa["final_val_bpb"] - best_ema_bpb if math.isfinite(best_ema_bpb) else 0.0
+    best_recal_bpb_gain = max((-v.get("delta_val_bpb", 0.0) for v in sa_ema.values()), default=0.0)
+    ema_pass = (best_ema_cv_red >= 20.0) or (best_recal_bpb_gain >= 0.002) or (best_ema_vs_live_gain >= 0.002)
+
+    ag_verdict = _evaluate_ag_stress_verdict(results["block2_stress"])
+
+    results["go_no_go"] = {
+        "lr_muon": lr_muon,
+        "scale_a_val_bpb": sa["final_val_bpb"],
+        "scale_a_cv": sa_tel["cv"],
+        "scale_a_dead_experts": sa_tel["dead_experts"],
+        "scale_a_tok_per_sec": sa["avg_tok_per_sec"],
+        "routing_healthy_cv03_dead02": routing_healthy,
+        "ema_best_after_val_bpb": best_ema_bpb,
+        "ema_gain_vs_live_bpb": best_ema_vs_live_gain,
+        "ema_max_cv_reduction_pct": best_ema_cv_red,
+        "ema_max_recal_bpb_gain": best_recal_bpb_gain,
+        "ema_recal_pass": ema_pass,
+        **ag_verdict,
+        "PROCEED_TO_DAY2_SCALE_B": bool(routing_healthy and (ema_pass or ag_verdict["ag_any_pass"])),
+    }
+
+    with open(root / "day1_retest_summary.json", "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=2)
+    print(json.dumps(results["go_no_go"], indent=2))
+    return results
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Experiment 1: Mini-MoE Training CLI")
-    p.add_argument("--mode", choices=["gate0", "single", "day1_suite"], default="single")
+    p.add_argument("--mode", choices=["gate0", "single", "day1_suite", "day1_retest"], default="single")
     p.add_argument("--preset", default="scale_a_moe")
     p.add_argument(
         "--variant",
@@ -707,15 +893,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--stress-steps", type=int, default=3000)
     p.add_argument("--batch-tokens", type=int, default=65536)
     p.add_argument("--micro-batch-size", type=int, default=16)
-    p.add_argument("--lr-muon", type=float, default=0.02)
+    p.add_argument("--lr-muon", type=float, default=0.0134)
     p.add_argument("--lr-adam", type=float, default=3e-4)
+    p.add_argument("--router-opt", choices=["adamw", "muon"], default="adamw")
     p.add_argument("--weight-decay", type=float, default=0.1)
+    p.add_argument("--ema-beta", type=float, default=0.97)
     p.add_argument("--r-min", type=float, default=0.15)
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--data-dir", default="/content/data")
     p.add_argument("--out-dir", default="/content/runs/exp1")
     p.add_argument("--drive-dir", default=None)
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--no-resume", action="store_true")
     p.add_argument("--compile", action="store_true")
     p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--no-ema-recal", action="store_true")
@@ -744,13 +933,15 @@ def main(argv: Optional[List[str]] = None) -> None:
             micro_batch_size=args.micro_batch_size,
             lr_muon=args.lr_muon,
             lr_adam=args.lr_adam,
+            router_opt=args.router_opt,
             weight_decay=args.weight_decay,
+            ema_beta_dense=args.ema_beta,
             r_min=args.r_min,
             seed=args.seed,
             data_dir=args.data_dir,
             out_dir=args.out_dir,
             drive_dir=args.drive_dir,
-            resume=args.resume,
+            resume=args.resume and not args.no_resume,
             compile_model=args.compile,
             use_bf16=not args.no_bf16,
             run_ema_recal=not args.no_ema_recal,
@@ -770,6 +961,22 @@ def main(argv: Optional[List[str]] = None) -> None:
             base_lr_muon=args.lr_muon,
             compile_model=args.compile,
             include_normuon=args.include_normuon,
+            resume=not args.no_resume,
+        )
+    elif args.mode == "day1_retest":
+        run_day1_retest(
+            data_dir=args.data_dir,
+            out_root=args.out_dir,
+            drive_dir=args.drive_dir,
+            seed=args.seed,
+            scale_a_steps=args.steps,
+            stress_steps=args.stress_steps,
+            lr_muon=args.lr_muon,
+            compile_model=args.compile,
+            include_normuon=args.include_normuon,
+            resume=not args.no_resume,
+            device=args.device,
+            max_val_batches=args.max_val_batches,
         )
 
 

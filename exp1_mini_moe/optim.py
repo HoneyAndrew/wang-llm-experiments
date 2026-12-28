@@ -33,30 +33,19 @@ POLAR_EXPRESS_5_COEFFS: List[Tuple[float, float, float]] = [
 ]
 
 
+_COMPILED_PE_CACHE: Dict[Tuple[int, Tuple[int, ...]], Any] = {}
+
+
 @torch.no_grad()
-def polar_express_5(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
-    """Compute 5-step Polar Express approximate polar factor for a 2D matrix `[m, n]`
-    or a 3D batch of expert matrices `[E, m, n]` using batched `torch.bmm` (zero loop over E).
-
-    Uses BF16 on CUDA for A100 Tensor Cores and FP32 on CPU for numerical precision.
-    """
-    if G.ndim not in (2, 3):
-        raise ValueError(f"polar_express_5 expects 2D or 3D tensor, got shape {tuple(G.shape)}")
-
-    squeeze_batch = G.ndim == 2
-    X = G.unsqueeze(0) if squeeze_batch else G
-
-    work_dtype = torch.bfloat16 if X.is_cuda else torch.float32
-    X = X.to(work_dtype)
-
+def _polar_express_core(X: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
+    """Core batched 3D `[B, m, n]` Polar Express routine (m <= n or transposed internally)."""
     transposed = X.size(-2) > X.size(-1)
     if transposed:
         X = X.transpose(-2, -1).contiguous()
 
     # Normalize each matrix slice independently by Frobenius norm * 1.01
-    norms = X.float().norm(dim=(-2, -1), keepdim=True).to(work_dtype)
-    # Zero matrices stay exact zero
-    nonzero = (norms > 0).to(work_dtype)
+    norms = X.float().norm(dim=(-2, -1), keepdim=True).to(X.dtype)
+    nonzero = (norms > 0).to(X.dtype)
     X = (X / (norms * 1.01 + eps)) * nonzero
 
     coeffs = POLAR_EXPRESS_5_COEFFS[:steps]
@@ -71,8 +60,49 @@ def polar_express_5(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch
 
     if transposed:
         X = X.transpose(-2, -1).contiguous()
+    return X.float()
 
-    out = X.float()
+
+@torch.no_grad()
+def polar_express_5(
+    G: torch.Tensor,
+    steps: int = 5,
+    eps: float = 1e-7,
+    compile_op: bool = False,
+) -> torch.Tensor:
+    """Compute 5-step Polar Express approximate polar factor for a 2D matrix `[m, n]`
+    or a 3D batch of expert matrices `[E, m, n]` using batched `torch.bmm` (zero loop over E).
+
+    Uses BF16 on CUDA for A100 Tensor Cores and FP32 on CPU for numerical precision.
+    When `compile_op=True` on CUDA, fuses the 5 NS iterations with `torch.compile`
+    (with clean fallback to eager on CPU or if compilation fails).
+    """
+    if G.ndim not in (2, 3):
+        raise ValueError(f"polar_express_5 expects 2D or 3D tensor, got shape {tuple(G.shape)}")
+
+    squeeze_batch = G.ndim == 2
+    X = G.unsqueeze(0) if squeeze_batch else G
+
+    work_dtype = torch.bfloat16 if X.is_cuda else torch.float32
+    X = X.to(work_dtype)
+
+    out: Optional[torch.Tensor] = None
+    if compile_op and X.is_cuda and hasattr(torch, "compile"):
+        try:
+            cache_key = (steps, tuple(X.shape))
+            fn = _COMPILED_PE_CACHE.get(cache_key)
+            if fn is None:
+                def _step_fn(inp: torch.Tensor) -> torch.Tensor:
+                    return _polar_express_core(inp, steps=steps, eps=eps)
+                fn = torch.compile(_step_fn, mode="default")
+                _COMPILED_PE_CACHE[cache_key] = fn
+            out = fn(X)
+        except Exception:
+            out = None
+
+    if out is None:
+        out = _polar_express_core(X, steps=steps, eps=eps)
+
     return out.squeeze(0) if squeeze_batch else out
 
 
@@ -125,22 +155,19 @@ def compute_compass_factors(
     o_norm = Of.norm(dim=(-2, -1))  # [E]
     g_norm = Gf.norm(dim=(-2, -1))  # [E]
     active = (g_norm > 0.0) & (o_norm > 0.0)
+    active_count = active.float().sum().clamp_min(1.0)
 
-    if not bool(active.any().item()):
-        zeros = torch.zeros_like(g_norm)
-        return zeros, zeros
-
-    # 1. Family Factor c_e
+    # 1. Family Factor c_e — completely branchless (zero CUDA .item() host sync!)
     inner = (Of * Gf).sum(dim=(-2, -1))
     cos_mat = inner / (o_norm * g_norm + eps_cos)
     a_e = torch.where(active, cos_mat.clamp_min(0.0) + eps_score, torch.zeros_like(cos_mat))
 
-    # Normalize across ACTIVE experts in the family so idle zeros never inflate active LR
-    # (reduces identically to global mean over E when all experts are active).
-    a_bar = a_e[active].mean().clamp_min(1e-12)
+    # Normalize across ACTIVE experts only so idle zeros never inflate active LR
+    # (a_e is exact 0 where ~active, so sum / active_count == a_e[active].mean()!).
+    a_bar = (a_e.sum() / active_count).clamp_min(1e-12)
     u_e = a_e / a_bar
     v_e = torch.where(active, u_e.clamp_max(1.0), torch.zeros_like(u_e))
-    v_bar = v_e[active].mean().clamp_min(1e-12)
+    v_bar = (v_e.sum() / active_count).clamp_min(1e-12)
     c_e = torch.where(active, v_e / v_bar, torch.zeros_like(v_e))
 
     # 2. Row-level Scalar Radius alpha_e in [0, 1]
@@ -218,6 +245,7 @@ class HybridMoEMuonOptimizer(torch.optim.Optimizer):
         use_normuon: bool = False,
         normuon_beta2: float = 0.95,
         compass_eps_score: float = 1e-6,
+        compile_polar_express: bool = False,
     ):
         defaults = dict(
             lr=lr_muon,
@@ -240,6 +268,7 @@ class HybridMoEMuonOptimizer(torch.optim.Optimizer):
         self.use_normuon = use_normuon or (variant == "ag_normuon_v2")
         self.normuon_beta2 = normuon_beta2
         self.compass_eps_score = compass_eps_score
+        self.compile_polar_express = compile_polar_express
         self.lr_ratio = 1.0  # updated by scheduler: eta_t / eta_max
 
     def set_lr_scale(self, scale: float) -> None:
@@ -294,7 +323,7 @@ class HybridMoEMuonOptimizer(torch.optim.Optimizer):
         buf.mul_(beta).add_(gf, alpha=1.0 - beta)
         upd_in = buf.mul(beta).add(gf, alpha=1.0 - beta) if self.nesterov else buf
 
-        O = polar_express_5(upd_in, steps=self.ns_steps)
+        O = polar_express_5(upd_in, steps=self.ns_steps, compile_op=self.compile_polar_express)
 
         if self.use_normuon:
             row_v = state["row_v"]
@@ -376,7 +405,7 @@ class HybridMoEMuonOptimizer(torch.optim.Optimizer):
             upd_in = buf * beta + gf * (1.0 - beta) if self.nesterov else buf
 
         # 2. Batched 3D Polar Express-5 orthogonalization across all E experts
-        O = polar_express_5(upd_in, steps=self.ns_steps)  # [E, m, n]
+        O = polar_express_5(upd_in, steps=self.ns_steps, compile_op=self.compile_polar_express)  # [E, m, n]
 
         # 3. Optional NorMuon row-wise second-moment normalization (strictly frozen at n=0 for AG)
         if self.use_normuon:
@@ -464,12 +493,13 @@ def build_exp1_optimizer(
     lr_adam: float = 3e-4,
     weight_decay: float = 0.1,
     momentum: float = 0.95,
-    router_opt: str = "muon",
+    router_opt: str = "adamw",
     use_energy_cal: bool = True,
     r_min: float = 0.15,
     r_max: float = 2.0,
     ag_power: float = 0.5,
     use_normuon: bool = False,
+    compile_polar_express: bool = False,
 ) -> HybridMoEMuonOptimizer:
     """Build parameter groups with MSSP (arXiv:2605.14200) LR multipliers and exact
     MoE layer references for zero-FLOP token-count lookup.
@@ -598,4 +628,5 @@ def build_exp1_optimizer(
         r_max=r_max,
         ag_power=ag_power,
         use_normuon=use_normuon,
+        compile_polar_express=compile_polar_express,
     )

@@ -46,12 +46,15 @@ class MoEConfig:
     tie_embeddings: bool = True
     rope_theta: float = 10000.0
     rms_norm_eps: float = 1e-6
-    # Hernanz (arXiv:2610.37914): batch-mean centering on Layer-0 router inputs
+    # Hernanz (arXiv:2610.37914): batch-mean centering on router inputs.
+    # Live A100 telemetry showed Layer-0 centering held cv=0.138 while uncentered Layers 1-7 collapsed;
+    # default to centering ALL MoE layers while keeping `hernanz_layer0_centering` backward-compatible.
     hernanz_layer0_centering: bool = True
-    # Qwen ID Balancing (arXiv:2609.39137) hyperparameters
-    id_ki: float = 0.004
-    id_kd: float = 0.002
-    bias_clamp: float = 4.0
+    hernanz_all_layers: bool = True
+    # Bounded Qwen ID Balancing (arXiv:2609.39137) hyperparameters on [0, 1] sigmoid scores
+    id_ki: float = 0.001
+    id_kd: float = 0.0005
+    bias_clamp: float = 1.5
     # Optional router z-loss (ST-MoE)
     router_z_loss_coef: float = 1e-3
     # Kernel preference on CUDA
@@ -250,7 +253,7 @@ class SparseMoELayer(nn.Module):
         self.d_ff_exp = cfg.d_ff_exp
         self.n_experts = cfg.n_experts
         self.top_k = cfg.top_k
-        self.hernanz_center = cfg.hernanz_layer0_centering and (layer_idx == 0)
+        self.hernanz_center = bool(cfg.hernanz_all_layers or (cfg.hernanz_layer0_centering and layer_idx == 0))
 
         self.shared_expert = SwiGLUFFN(cfg.d_model, cfg.d_ff_shared) if cfg.d_ff_shared > 0 else None
 
@@ -272,6 +275,7 @@ class SparseMoELayer(nn.Module):
         self.register_buffer("step_expert_counts", torch.zeros(cfg.n_experts, dtype=torch.float32), persistent=False)
         self.register_buffer("ema_expert_counts", torch.zeros(cfg.n_experts, dtype=torch.float32), persistent=False)
         self._ema_counts_initialized: bool = False
+        self._has_step_counts: bool = False
         self.accumulate_step_counts: bool = False
 
         self.last_telemetry: Dict[str, float] = {}
@@ -279,36 +283,47 @@ class SparseMoELayer(nn.Module):
 
     def reset_step_counts(self) -> None:
         self.step_expert_counts.zero_()
+        self._has_step_counts = False
 
     def get_active_expert_counts(self) -> torch.Tensor:
-        """Return step-accumulated counts if populated, else last forward counts."""
-        if float(self.step_expert_counts.sum().item()) > 0.0:
+        """Return step-accumulated counts if populated, else last forward counts (zero CUDA host sync)."""
+        if self._has_step_counts:
             return self.step_expert_counts
         return self.last_expert_counts
 
     @torch.no_grad()
     def _record_routing_stats(self, counts_f: torch.Tensor) -> None:
+        """Pure GPU tensor accumulation during forward() — ZERO .item() CUDA host syncs in hot path."""
         self.last_expert_counts.copy_(counts_f)
         if self.accumulate_step_counts:
             self.step_expert_counts.add_(counts_f)
+            self._has_step_counts = True
         else:
             self.step_expert_counts.copy_(counts_f)
+            self._has_step_counts = True
 
-        # Rolling 100-step EMA of counts for starved_10pct tracking (alpha=0.02 ~ 50-100 step window)
-        if not self._ema_counts_initialized:
-            self.ema_expert_counts.copy_(counts_f)
-            self._ema_counts_initialized = True
-        else:
-            self.ema_expert_counts.mul_(0.98).add_(counts_f, alpha=0.02)
-
+    @torch.no_grad()
+    def compute_telemetry(self) -> Dict[str, float]:
+        """Compute scalar routing telemetry lazily (called on log/eval steps, not every microbatch)."""
+        counts_f = self.get_active_expert_counts().float()
+        if float(counts_f.sum().item()) <= 0.0:
+            return {
+                "cv": 0.0,
+                "max_vio": 0.0,
+                "min_vio": 0.0,
+                "dead_experts": 0.0,
+                "starved_10pct": 0.0,
+                "bias_span": float((self.router_bias.max() - self.router_bias.min()).item()),
+            }
         mean_c = counts_f.mean().clamp_min(1e-8)
         std_c = counts_f.std(unbiased=False)
         cv = float((std_c / mean_c).item())
         max_vio = float(((counts_f.max() - mean_c) / mean_c).item())
         min_vio = float(((mean_c - counts_f.min()) / mean_c).item())
         dead = float((counts_f == 0).float().mean().item())
-        ema_mean = self.ema_expert_counts.mean().clamp_min(1e-8)
-        starved = float((self.ema_expert_counts < 0.1 * ema_mean).float().mean().item())
+        ema_src = self.ema_expert_counts if self._ema_counts_initialized else counts_f
+        ema_mean = ema_src.mean().clamp_min(1e-8)
+        starved = float((ema_src < 0.1 * ema_mean).float().mean().item())
         bias_span = float((self.router_bias.max() - self.router_bias.min()).item())
 
         self.last_telemetry = {
@@ -319,6 +334,7 @@ class SparseMoELayer(nn.Module):
             "starved_10pct": starved,
             "bias_span": bias_span,
         }
+        return self.last_telemetry
 
     @torch.no_grad()
     def update_id_balancing_bias(
@@ -328,45 +344,46 @@ class SparseMoELayer(nn.Module):
         kd: Optional[float] = None,
         clamp: Optional[float] = None,
     ) -> Dict[str, float]:
-        """Qwen ID Balancing (arXiv:2609.39137):
-        - Normalized error e_i(t) = (n_bar - n_i) / n_bar = 1 - r_i
-        - Integral update scales smoothly with error magnitude: K_i * e_i(t)
-        - Gated derivative fires ONLY when imbalance worsens: e_i(t) * (e_i(t) - e_i(t-1)) > 0
-        - Zero-mean re-centering strips common bias drift.
+        """Bounded Qwen ID Balancing (arXiv:2609.39137) — pure GPU update (no host sync unless caller reads telemetry):
+        - Bounded relative load error: err_i(t) = tanh((n_bar - n_i) / n_bar) in (-1, 1)
+          (recovers DeepSeek's bounded sign at extreme skew like max_vio=31 while staying proportional near 0!)
+        - Integral update: K_i * err_i(t)
+        - Gated derivative fires ONLY when imbalance worsens: err_i(t) * (err_i(t) - err_i(t-1)) > 0
+        - Zero-mean re-centering strips common bias drift, clamped to [-bias_clamp, +bias_clamp].
         """
         c = self.get_active_expert_counts() if counts is None else counts.float()
-        total = float(c.sum().item())
-        if total <= 0.0:
-            return {"cv": 0.0, "max_vio": 0.0, "bias_span": float((self.router_bias.max() - self.router_bias.min()).item())}
+        total = c.sum()
+        # Update rolling EMA of expert counts once per step (pure GPU)
+        if not self._ema_counts_initialized:
+            self.ema_expert_counts.copy_(c)
+            self._ema_counts_initialized = True
+        else:
+            self.ema_expert_counts.mul_(0.98).add_(c, alpha=0.02)
 
         ki_val = self.cfg.id_ki if ki is None else ki
         kd_val = self.cfg.id_kd if kd is None else kd
         clamp_val = self.cfg.bias_clamp if clamp is None else clamp
 
+        has_tokens = total > 0.0
         n_bar = c.mean().clamp_min(1e-8)
-        err = (n_bar - c) / n_bar  # dimensionless in (-inf, 1]
+        # Strictly bounded in (-1, 1) to prevent bang-bang oscillation on [0, 1] sigmoid scores!
+        err = torch.tanh((n_bar - c) / n_bar)
 
         integral_term = ki_val * err
-        if bool(self.has_prev_error.item()):
-            delta_err = err - self.prev_load_error
-            worsening = (err * delta_err) > 0.0
-            deriv_term = kd_val * torch.where(worsening, delta_err, torch.zeros_like(delta_err))
-        else:
-            deriv_term = torch.zeros_like(err)
+        delta_err = err - self.prev_load_error
+        worsening = (err * delta_err) > 0.0
+        deriv_term = kd_val * torch.where(worsening, delta_err, torch.zeros_like(delta_err))
+        deriv_term = torch.where(self.has_prev_error, deriv_term, torch.zeros_like(deriv_term))
 
-        self.prev_load_error.copy_(err)
-        self.has_prev_error.fill_(True)
+        self.prev_load_error.copy_(torch.where(has_tokens, err, self.prev_load_error))
+        self.has_prev_error.copy_(self.has_prev_error | has_tokens)
 
-        self.router_bias.add_(integral_term + deriv_term)
+        delta_bias = torch.where(has_tokens, integral_term + deriv_term, torch.zeros_like(err))
+        self.router_bias.add_(delta_bias)
         # Zero-mean re-centering (arXiv:2609.39137)
         self.router_bias.sub_(self.router_bias.mean())
         self.router_bias.clamp_(-clamp_val, clamp_val)
-
-        return {
-            "cv": float((c.std(unbiased=False) / n_bar).item()),
-            "max_vio": float(((c.max() - n_bar) / n_bar).item()),
-            "bias_span": float((self.router_bias.max() - self.router_bias.min()).item()),
-        }
+        return {}
 
     def _routed_forward_scattermoe(
         self,
@@ -612,20 +629,9 @@ class MiniMoETransformer(nn.Module):
     @torch.no_grad()
     def update_all_id_biases(
         self, ki: Optional[float] = None, kd: Optional[float] = None, clamp: Optional[float] = None
-    ) -> Dict[str, float]:
-        layers = self.moe_layers()
-        if not layers:
-            return {"cv": 0.0, "max_vio": 0.0, "layer0_bias_span": 0.0}
-        cvs, max_vios = [], []
-        for moe in layers:
-            st = moe.update_id_balancing_bias(ki=ki, kd=kd, clamp=clamp)
-            cvs.append(st["cv"])
-            max_vios.append(st["max_vio"])
-        return {
-            "cv": sum(cvs) / len(cvs),
-            "max_vio": max(max_vios),
-            "layer0_bias_span": float((layers[0].router_bias.max() - layers[0].router_bias.min()).item()),
-        }
+    ) -> None:
+        for moe in self.moe_layers():
+            moe.update_id_balancing_bias(ki=ki, kd=kd, clamp=clamp)
 
     def routing_telemetry(self) -> Dict[str, float]:
         layers = self.moe_layers()
@@ -639,17 +645,7 @@ class MiniMoETransformer(nn.Module):
                 "layer0_bias_span": 0.0,
                 "layer0_cv": 0.0,
             }
-        tels = [m.last_telemetry for m in layers if m.last_telemetry]
-        if not tels:
-            return {
-                "cv": 0.0,
-                "max_vio": 0.0,
-                "min_vio": 0.0,
-                "dead_experts": 0.0,
-                "starved_10pct": 0.0,
-                "layer0_bias_span": 0.0,
-                "layer0_cv": 0.0,
-            }
+        tels = [m.compute_telemetry() for m in layers]
         return {
             "cv": sum(t["cv"] for t in tels) / len(tels),
             "max_vio": max(t["max_vio"] for t in tels),
@@ -727,6 +723,5 @@ class MiniMoETransformer(nn.Module):
                 "loss": total_loss,
                 "ce_loss": ce_loss,
                 "z_loss": z_loss,
-                "telemetry": self.routing_telemetry(),
             }
         return total_loss
